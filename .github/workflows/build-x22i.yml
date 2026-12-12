@@ -1,0 +1,253 @@
+name: Build NordicTrack X22i ARM64 APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Upstream branch/ref in cagnulein/qdomyos-zwift (falls back to master if merged)"
+        required: false
+        default: "nordictrack-build-grpc"
+      publish_release:
+        description: "Publish signed APK as a GitHub Release on this fork"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-x22i-arm64:
+    runs-on: ubuntu-22.04
+    env:
+      DISPLAY: ":99"
+
+    steps:
+      - name: Resolve upstream ref
+        id: resolve
+        run: |
+          WANT="${{ inputs.source_ref || 'nordictrack-build-grpc' }}"
+          if git ls-remote --exit-code --heads https://github.com/cagnulein/qdomyos-zwift.git "$WANT" >/dev/null 2>&1; then
+            REF="$WANT"
+          else
+            echo "Branch '$WANT' not found upstream (likely merged); falling back to master"
+            REF="master"
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "Resolved upstream ref: $REF"
+
+      - name: Checkout upstream QZ source
+        uses: actions/checkout@v4
+        with:
+          repository: cagnulein/qdomyos-zwift
+          ref: ${{ steps.resolve.outputs.ref }}
+          submodules: "false"
+
+      - name: Checkout submodules
+        run: |
+          git submodule init
+          git submodule update --init --recursive
+
+      - name: Record source metadata
+        id: meta
+        run: |
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          BUILD_DATE=$(date -u +%Y.%m.%d)
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "build_date=$BUILD_DATE" >> "$GITHUB_OUTPUT"
+          echo "tag=x22i-${BUILD_DATE}-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Install host Qt tools
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            qtbase5-dev qtchooser qt5-qmake qtbase5-dev-tools \
+            qtquickcontrols2-5-dev libqt5bluetooth5 libqt5widgets5 \
+            libqt5positioning5 libqt5xml5 qtconnectivity5-dev \
+            qtpositioning5-dev libqt5charts5-dev libqt5charts5 \
+            libqt5networkauth5-dev libqt5websockets5* \
+            libxcb-randr0-dev libxcb-xtest0-dev libxcb-xinerama0-dev \
+            libxcb-shape0-dev libxcb-xkb-dev
+
+      - name: Install Qt 5.15.0 for Android
+        uses: jdpurcell/install-qt-action@v5
+        with:
+          version: "5.15.0"
+          host: "linux"
+          target: "android"
+          arch: "android"
+          modules: "qtcharts qtnetworkauth qtpurchasing"
+          dir: "${{ github.workspace }}/output/android/"
+          cache: "true"
+          cache-key-prefix: "install-qt-action-android-x22i"
+
+      - name: Install Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Patch Qt Android Bluetooth & qthttpserver headers
+        run: |
+          cp qt-patches/android/5.15.0/jar/*.* "${{ github.workspace }}/output/android/Qt/5.15.0/android/jar/"
+          cp qHttpServerBin/5.15.2/headers/* src/qthttpserver/src/3rdparty/http-parser/
+
+      - name: Configure NDK 21 & Compile X22i ARM64 Binary
+        run: |
+          set -euo pipefail
+          ANDROID_ROOT="/usr/local/lib/android"
+          ANDROID_SDK_ROOT="${ANDROID_ROOT}/sdk"
+          SDKMANAGER="${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          echo "y" | "$SDKMANAGER" "ndk;21.4.7075529" "platforms;android-37.0" "build-tools;36.0.0" --channel=3
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          if [ -d "$SDK_ROOT/platforms/android-37.0" ] && [ ! -e "$SDK_ROOT/platforms/android-37" ]; then
+            ln -s android-37.0 "$SDK_ROOT/platforms/android-37"
+          fi
+
+          QT_BT_JAR="${{ github.workspace }}/output/android/Qt/5.15.0/android/jar/QtAndroidBluetooth.jar"
+          bash "${{ github.workspace }}/qt-patches/android/5.15.0/build_qtandroid_bluetooth_jar.sh" \
+            "$QT_BT_JAR" "$SDK_ROOT/platforms/android-37.0/android.jar" "$QT_BT_JAR"
+
+          export ANDROID_NDK="${ANDROID_SDK_ROOT}/ndk-bundle"
+          export ANDROID_NDK_ROOT="${ANDROID_NDK}"
+
+          # Clean open-source GPLv3 secret.h (no Peloton/Cesium/SMTP/trial macros)
+          cd src
+          cat > secret.h <<'EOF'
+          #define STRAVA_SECRET_KEY ""
+          #define PELOTON_SECRET_KEY ""
+          #define SMTP_USERNAME ""
+          #define SMTP_PASSWORD ""
+          #define SMTP_SERVER ""
+          #define INTERVALSICU_CLIENT_ID ""
+          #define INTERVALSICU_CLIENT_SECRET ""
+          EOF
+          touch inner_templates/googlemaps/cesium-key.js
+
+          # Default NordicTrack GlassOS gRPC host to localhost (runs directly on X22i console)
+          python3 - <<'PY'
+          from pathlib import Path
+
+          replacements = {
+              Path("settings.qml"): (
+                  '            property string nordictrack_2950_ip: ""',
+                  '            property string nordictrack_2950_ip: "localhost"',
+              ),
+              Path("qzsettings.cpp"): (
+                  'const QString QZSettings::default_nordictrack_2950_ip = QStringLiteral("");',
+                  'const QString QZSettings::default_nordictrack_2950_ip = QStringLiteral("localhost");',
+              ),
+          }
+          for path, (original, variant) in replacements.items():
+              contents = path.read_text()
+              if contents.count(original) != 1:
+                  raise SystemExit(f"Expected exactly one {original!r} in {path}")
+              path.write_text(contents.replace(original, variant))
+          PY
+          cd ..
+
+          ln -sfn "$ANDROID_SDK_ROOT/ndk/21.4.7075529" "$ANDROID_NDK"
+          rm -rf /usr/local/lib/android/sdk/ndk/25.1.8937393
+          lrelease src/qdomyos-zwift.pri
+
+          # Build qthttpserver with Android NDK 21
+          cd src/qthttpserver
+          qmake
+          make -j$(nproc)
+          make install
+          cd ../..
+
+          # Compile arm64-v8a only (matches X22i MT8163 SoC, ~half APK size)
+          qmake -spec android-clang \
+            'ANDROID_ABIS=arm64-v8a' \
+            'ANDROID_NDK_ROOT=/usr/local/lib/android/sdk/ndk/21.4.7075529'
+          make -j$(nproc)
+          make INSTALL_ROOT="${{ github.workspace }}/output/android/" install
+
+          cp src/android-qdomyos-zwift-deployment-settings.json src/android-qdomyos-zwift-x22i-deployment-settings.json
+          sed -i '1s|{|{\n   "android-extra-libs": "${{ github.workspace }}/android_openssl/no-asm/latest/arm64/libcrypto_1_1.so,${{ github.workspace }}/android_openssl/no-asm/latest/arm64/libssl_1_1.so",|' src/android-qdomyos-zwift-x22i-deployment-settings.json
+          sed -i 's/"android-debug"/"android-nordictrack-treadmill"/g' src/android-qdomyos-zwift-x22i-deployment-settings.json
+          sed -i 's/android-debug\.apk/qz-x22i-arm64.apk/g' src/android-qdomyos-zwift-x22i-deployment-settings.json
+
+      - name: Package Android APK
+        run: |
+          set -euo pipefail
+          cd src
+          mkdir -p "${{ github.workspace }}/output/android"
+          rsync -a --exclude build --exclude .gradle android/ "${{ github.workspace }}/output/android/"
+          androiddeployqt \
+            --input android-qdomyos-zwift-x22i-deployment-settings.json \
+            --output "${{ github.workspace }}/output/android/" \
+            --android-platform android-37.0 \
+            --gradle --aux-mode
+
+          export GRADLE_USER_HOME="${{ github.workspace }}/.gradle-android"
+          export GRADLE_OPTS="-Dgradle.user.home=$GRADLE_USER_HOME"
+          export GRADLE_DIST_DIR="${{ github.workspace }}/gradle-9.3.1"
+          export QT_ANDROID_DIR="${{ github.workspace }}/output/android/Qt/5.15.0/android"
+          mkdir -p "$GRADLE_USER_HOME"
+          rm -f "$GRADLE_USER_HOME/gradle.properties" "$HOME/.gradle/gradle.properties"
+          find "${{ github.workspace }}/output/android" \( -name '*.properties' -o -name '*.gradle' -o -name '*.gradle.kts' \) \
+            -exec sed -i '/android\.bundle\.enableUncompressedNativeLibs/d' {} +
+          printf '\nqt5AndroidDir=%s/src/android/java\n' "$QT_ANDROID_DIR" >> "${{ github.workspace }}/output/android/gradle.properties"
+
+          if [ ! -x "$GRADLE_DIST_DIR/bin/gradle" ]; then
+            curl -fsSL https://services.gradle.org/distributions/gradle-9.3.1-bin.zip -o /tmp/gradle-9.3.1-bin.zip
+            unzip -q /tmp/gradle-9.3.1-bin.zip -d "${{ github.workspace }}"
+          fi
+
+          "$GRADLE_DIST_DIR/bin/gradle" -g "$GRADLE_USER_HOME" --no-daemon -p "${{ github.workspace }}/output/android" assembleDebug
+          mv "${{ github.workspace }}/output/android/build/outputs/apk/debug/android-debug.apk" \
+             "${{ github.workspace }}/output/android/build/outputs/apk/debug/qz-x22i-arm64.apk"
+
+      - name: Sign APK with personal X22i keystore
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          SIGNING_ALIAS: ${{ secrets.ALIAS }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          APK_PATH: ${{ github.workspace }}/output/android/build/outputs/apk/debug/qz-x22i-arm64.apk
+        run: |
+          set -euo pipefail
+          KEYSTORE="$RUNNER_TEMP/x22i-signing-key.p12"
+          SIGNED_APK="$RUNNER_TEMP/qz-x22i-arm64-signed.apk"
+          trap 'rm -f "$KEYSTORE" "$SIGNED_APK"' EXIT
+
+          printf '%s' "$SIGNING_KEY" | base64 --decode > "$KEYSTORE"
+          APKSIGNER=$(find /usr/local/lib/android/sdk/build-tools -name apksigner | sort | tail -n 1)
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE" \
+            --ks-type pkcs12 \
+            --ks-key-alias "$SIGNING_ALIAS" \
+            --ks-pass env:KEY_STORE_PASSWORD \
+            --key-pass env:KEY_PASSWORD \
+            --out "$SIGNED_APK" \
+            "$APK_PATH"
+          mv "$SIGNED_APK" "$APK_PATH"
+          "$APKSIGNER" verify --print-certs "$APK_PATH" | grep -F "SHA-256 digest"
+          ls -lh "$APK_PATH"
+          sha256sum "$APK_PATH" | tee "${APK_PATH}.sha256"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qz-x22i-arm64
+          path: |
+            ${{ github.workspace }}/output/android/build/outputs/apk/debug/qz-x22i-arm64.apk
+            ${{ github.workspace }}/output/android/build/outputs/apk/debug/qz-x22i-arm64.apk.sha256
+          retention-days: 90
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release != false }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "QZ X22i ARM64 (${{ steps.meta.outputs.build_date }} / ${{ steps.meta.outputs.short_sha }})"
+          body: |
+            Personal GPLv3 `arm64-v8a` build for NordicTrack Commercial X22i (`nordictrack_2950_ip=localhost`).
+            - Upstream source: `cagnulein/qdomyos-zwift@${{ steps.resolve.outputs.ref }}` (`${{ steps.meta.outputs.short_sha }}`)
+            - Signed with permanent personal X22i keystore for in-place upgrades.
+          files: |
+            ${{ github.workspace }}/output/android/build/outputs/apk/debug/qz-x22i-arm64.apk
+            ${{ github.workspace }}/output/android/build/outputs/apk/debug/qz-x22i-arm64.apk.sha256
